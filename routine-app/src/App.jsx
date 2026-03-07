@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from "recharts";
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -13,6 +13,8 @@ const DEFAULT_TASKS = [
   { id: "night_protein", label: "夜プロテイン飲む", icon: "🥛", category: "body" },
   { id: "zma", label: "夜ZMA飲む", icon: "💊", category: "health" },
   { id: "floss", label: "フロスする", icon: "🦷", category: "health" },
+  { id: "cold_shower", label: "水シャワー", icon: "🚿", category: "discipline" },
+  { id: "stretch_tfl", label: "大腿筋膜張筋伸ばし", icon: "🦵", category: "body" },
 ];
 
 const CAT_COLORS = { body:"#00ff88", health:"#00cfff", mind:"#ff9f00", discipline:"#ff4466" };
@@ -150,6 +152,7 @@ export default function App() {
   const [tasks,   setTasks]   = useState(null);
   const [gs,      setGs]      = useState(null);
   const [hist,    setHist]    = useState({});
+  const [xpHist,  setXpHist]  = useState({});
   const [badges,  setBadges]  = useState([]);
   const [loaded,  setLoaded]  = useState(false);
   const [flash,   setFlash]   = useState({});
@@ -159,41 +162,98 @@ export default function App() {
   const [addIco,  setAddIco]  = useState("🎯");
   const [addCat,  setAddCat]  = useState("body");
   const [rPer,    setRPer]    = useState("week");
-  const td = todayStr();
+  const [td,      setTd]      = useState(todayStr());
+  const [dragIdx, setDragIdx] = useState(null);
+  const [dragOverIdx, setDragOverIdx] = useState(null);
+  const touchDragRef = useRef({active:false, startY:0, currentY:0, itemHeight:0, startIdx:null});
 
   // Load
   useEffect(() => {
     (async () => {
+      // Always set defaults first so tasks is never null
+      setGs({xp:0,tasks:{}}); setTasks(DEFAULT_TASKS); setHist({}); setBadges([]); setXpHist({});
       try {
-        const [sr,tr,hr,br] = await Promise.all([
+        if (typeof window.storage === "undefined") { setLoaded(true); return; }
+        const [sr,tr,hr,br,xr] = await Promise.all([
           window.storage.get("rs2-state" ).catch(()=>null),
           window.storage.get("rs2-tasks" ).catch(()=>null),
           window.storage.get("rs2-hist"  ).catch(()=>null),
           window.storage.get("rs2-badges").catch(()=>null),
+          window.storage.get("rs2-xphist").catch(()=>null),
         ]);
-        setGs    (sr ? JSON.parse(sr.value) : {xp:0,tasks:{}});
-        setTasks (tr ? JSON.parse(tr.value) : DEFAULT_TASKS);
-        setHist  (hr ? JSON.parse(hr.value) : {});
-        setBadges(br ? JSON.parse(br.value) : []);
-      } catch { setGs({xp:0,tasks:{}}); setTasks(DEFAULT_TASKS); }
+        if (sr) setGs(JSON.parse(sr.value));
+        if (tr) setTasks(JSON.parse(tr.value));
+        if (hr) setHist(JSON.parse(hr.value));
+        if (br) setBadges(JSON.parse(br.value));
+        if (xr) setXpHist(JSON.parse(xr.value));
+      } catch(e) { console.warn("Storage load error:", e); }
       setLoaded(true);
     })();
   }, []);
 
-  const save = useCallback((ngs,nt,nh,nb) => {
+  // Midnight reset — recalculate td when day changes
+  useEffect(() => {
+    const calcMs = () => {
+      const now = new Date();
+      const next = new Date(now); next.setHours(24,0,0,0);
+      return next - now;
+    };
+    let timer = setTimeout(function tick() {
+      setTd(todayStr());
+      timer = setTimeout(tick, calcMs());
+    }, calcMs());
+    return () => clearTimeout(timer);
+  }, []);
+
+  const save = useCallback((ngs,nt,nh,nb,nxh) => {
+    if (typeof window.storage === "undefined") return;
     Promise.all([
       window.storage.set("rs2-state",  JSON.stringify(ngs)),
       window.storage.set("rs2-tasks",  JSON.stringify(nt)),
       window.storage.set("rs2-hist",   JSON.stringify(nh)),
       window.storage.set("rs2-badges", JSON.stringify(nb)),
+      window.storage.set("rs2-xphist", JSON.stringify(nxh||{})),
     ]).catch(console.error);
   }, []);
 
-  // Check task
+  // Check task (toggle)
   const handleCheck = useCallback((taskId) => {
     if (!gs||!tasks) return;
     const todayList = hist[td]||[];
-    if (todayList.includes(taskId)) return;
+    const alreadyChecked = todayList.includes(taskId);
+
+    if (alreadyChecked) {
+      // ── Uncheck ──
+      const xpGained = (xpHist[td]||{})[taskId] || 10;
+      const t_ = gs.tasks[taskId]||{};
+      // find previous check date before today
+      const prevDate = Object.keys(hist).filter(d=>d<td&&(hist[d]||[]).includes(taskId)).sort().pop()||null;
+      const prevStreak = prevDate ? (()=>{
+        // recount streak up to prevDate
+        let s=0, cur=prevDate;
+        while(true){
+          if(!(hist[cur]||[]).includes(taskId)) break;
+          s++;
+          const p=new Date(cur); p.setDate(p.getDate()-1);
+          cur=toDate(p);
+        }
+        return s;
+      })() : 0;
+
+      const ngs = {...gs, xp: Math.max(0, gs.xp - xpGained), tasks:{...gs.tasks,[taskId]:{
+        ...t_,
+        streak: prevStreak,
+        lastChecked: prevDate,
+        totalDone: Math.max(0,(t_.totalDone||1)-1),
+      }}};
+      const nh  = {...hist, [td]: todayList.filter(id=>id!==taskId)};
+      const nxh = {...xpHist, [td]: {...(xpHist[td]||{}), [taskId]: undefined}};
+      setGs(ngs); setHist(nh); setXpHist(nxh);
+      save(ngs, tasks, nh, badges, nxh);
+      return;
+    }
+
+    // ── Check ──
     setFlash(p=>({...p,[taskId]:true}));
     setTimeout(()=>setFlash(p=>({...p,[taskId]:false})),700);
 
@@ -204,12 +264,13 @@ export default function App() {
 
     const ngs = {...gs, xp:gs.xp+xpG, tasks:{...gs.tasks,[taskId]:{streak:nStreak,lastChecked:td,longestStreak:Math.max(t_.longestStreak||0,nStreak),totalDone:(t_.totalDone||0)+1}}};
     const nh  = {...hist,[td]:[...todayList,taskId]};
+    const nxh = {...xpHist,[td]:{...(xpHist[td]||{}),[taskId]:xpG}};
     const nbi = evalBadges(ngs,nh,tasks,badges);
     const nb  = [...badges,...nbi];
-    setGs(ngs); setHist(nh); setBadges(nb);
-    save(ngs,tasks,nh,nb);
+    setGs(ngs); setHist(nh); setXpHist(nxh); setBadges(nb);
+    save(ngs,tasks,nh,nb,nxh);
     if (nbi.length) { setPopup(BADGES.find(b=>b.id===nbi[0])); setTimeout(()=>setPopup(null),3500); }
-  },[gs,tasks,hist,badges,td,save]);
+  },[gs,tasks,hist,xpHist,badges,td,save]);
 
   // Check all unchecked tasks at once
   const handleCheckAll = useCallback(()=>{
@@ -220,6 +281,7 @@ export default function App() {
 
     let ngs = {...gs, tasks:{...gs.tasks}};
     let newList = [...todayList];
+    let nxh = {...xpHist, [td]:{...(xpHist[td]||{})}};
     const newFlash = {};
 
     for (const task of unchecked) {
@@ -229,6 +291,7 @@ export default function App() {
       const xpG = 10+Math.min(nStreak*2,40);
       ngs = {...ngs, xp:ngs.xp+xpG, tasks:{...ngs.tasks,[task.id]:{streak:nStreak,lastChecked:td,longestStreak:Math.max(t_.longestStreak||0,nStreak),totalDone:(t_.totalDone||0)+1}}};
       newList.push(task.id);
+      nxh[td][task.id] = xpG;
       newFlash[task.id]=true;
     }
 
@@ -237,28 +300,68 @@ export default function App() {
     const nb  = [...badges,...nbi];
     setFlash(newFlash);
     setTimeout(()=>setFlash({}),700);
-    setGs(ngs); setHist(nh); setBadges(nb);
-    save(ngs,tasks,nh,nb);
+    setGs(ngs); setHist(nh); setXpHist(nxh); setBadges(nb);
+    save(ngs,tasks,nh,nb,nxh);
     if (nbi.length) { setPopup(BADGES.find(b=>b.id===nbi[0])); setTimeout(()=>setPopup(null),3500); }
-  },[gs,tasks,hist,badges,td,save]);
+  },[gs,tasks,hist,xpHist,badges,td,save]);
 
   // Task management
   const handleAdd = useCallback(()=>{
     if (!addLbl.trim()) return;
     const nt=[...tasks,{id:"c_"+Date.now(),label:addLbl.trim(),icon:addIco,category:addCat}];
-    setTasks(nt); setAddLbl(""); save(gs,nt,hist,badges);
-  },[addLbl,addIco,addCat,tasks,gs,hist,badges,save]);
+    setTasks(nt); setAddLbl(""); save(gs,nt,hist,badges,xpHist);
+  },[addLbl,addIco,addCat,tasks,gs,hist,badges,xpHist,save]);
 
   const handleDel = useCallback((id)=>{
-    const nt=tasks.filter(t=>t.id!==id); setTasks(nt); save(gs,nt,hist,badges);
-  },[tasks,gs,hist,badges,save]);
+    const nt=tasks.filter(t=>t.id!==id); setTasks(nt); save(gs,nt,hist,badges,xpHist);
+  },[tasks,gs,hist,badges,xpHist,save]);
 
   const handleMove = useCallback((id,dir)=>{
     const i=tasks.findIndex(t=>t.id===id);
     if ((dir<0&&i===0)||(dir>0&&i===tasks.length-1)) return;
     const nt=[...tasks]; [nt[i],nt[i+dir]]=[nt[i+dir],nt[i]];
-    setTasks(nt); save(gs,nt,hist,badges);
-  },[tasks,gs,hist,badges,save]);
+    setTasks(nt); save(gs,nt,hist,badges,xpHist);
+  },[tasks,gs,hist,badges,xpHist,save]);
+
+  const reorderTasks = useCallback((fromIdx, toIdx) => {
+    if (fromIdx === toIdx || toIdx < 0 || toIdx >= tasks.length) return;
+    const nt = [...tasks];
+    nt.splice(toIdx, 0, nt.splice(fromIdx, 1)[0]);
+    setTasks(nt);
+    save(gs, nt, hist, badges, xpHist);
+  }, [tasks, gs, hist, badges, xpHist, save]);
+
+  const handleTouchStart = useCallback((e, idx) => {
+    if (!editMode) return;
+    const ref = touchDragRef.current;
+    ref.active = true;
+    ref.startY = e.touches[0].clientY;
+    ref.currentY = e.touches[0].clientY;
+    ref.startIdx = idx;
+    ref.itemHeight = e.currentTarget.getBoundingClientRect().height + 6;
+    setDragIdx(idx);
+    setDragOverIdx(idx);
+  }, [editMode]);
+
+  const handleTouchMove = useCallback((e) => {
+    if (!touchDragRef.current.active || !tasks) return;
+    e.preventDefault();
+    const ref = touchDragRef.current;
+    ref.currentY = e.touches[0].clientY;
+    const delta = ref.currentY - ref.startY;
+    const offset = Math.round(delta / ref.itemHeight);
+    const newIdx = Math.max(0, Math.min(tasks.length - 1, ref.startIdx + offset));
+    setDragOverIdx(newIdx);
+  }, [tasks]);
+
+  const handleTouchEnd = useCallback(() => {
+    const ref = touchDragRef.current;
+    if (!ref.active) return;
+    ref.active = false;
+    reorderTasks(ref.startIdx, dragOverIdx);
+    setDragIdx(null);
+    setDragOverIdx(null);
+  }, [dragOverIdx, reorderTasks]);
 
   // Derived
   const todayList   = useMemo(()=>hist[td]||[],[hist,td]);
@@ -376,7 +479,7 @@ export default function App() {
                 const cc=CAT_COLORS[task.category];
                 return (
                   <div key={task.id} className={`task-row${checked?" done":""}${flash[task.id]?" fl":""}`}
-                    onClick={()=>handleCheck(task.id)} style={{borderLeftColor:checked?cc:"transparent"}}>
+                    onClick={()=>handleCheck(task.id)} style={{borderLeftColor:checked?cc:"transparent",cursor:"pointer"}}>
                     <div className={`circ${checked?" done":""}`}>{checked?"✓":""}</div>
                     <div style={{flex:1,minWidth:0}}>
                       <div style={{display:"flex",alignItems:"center",gap:7,marginBottom:3}}>
@@ -387,6 +490,7 @@ export default function App() {
                         {(t_.streak||0)>0&&<span className="mf" style={{fontSize:10,padding:"1px 7px",borderRadius:20,background:`${cc}18`,border:`1px solid ${cc}44`,color:cc}}>🔥 {t_.streak}日連続</span>}
                         {stale&&<span className="mf" style={{fontSize:10,padding:"1px 7px",borderRadius:20,background:"rgba(255,68,102,.12)",border:"1px solid rgba(255,68,102,.3)",color:"#ff6688"}}>⚠ {ds}日間未実施</span>}
                         {!t_.lastChecked&&<span className="mf" style={{fontSize:10,color:"rgba(255,255,255,.2)"}}>まだ未実施</span>}
+                        {checked&&<span className="mf" style={{fontSize:10,color:"rgba(255,255,255,.18)"}}>タップで取り消し</span>}
                       </div>
                     </div>
                     <div style={{textAlign:"right"}}>
@@ -560,23 +664,41 @@ export default function App() {
             <div style={{display:"flex",flexDirection:"column",gap:6,marginBottom:22}}>
               {tasks.map((t,i)=>{
                 const cc=CAT_COLORS[t.category];
+                const isDragging = dragIdx===i;
+                const isOver = dragOverIdx===i && dragIdx!==null && dragIdx!==i;
                 return (
-                  <div key={t.id} className="card" style={{display:"flex",alignItems:"center",gap:10,padding:"10px 12px"}}>
+                  <div key={t.id}
+                    className="card"
+                    onTouchStart={e=>handleTouchStart(e,i)}
+                    onTouchMove={handleTouchMove}
+                    onTouchEnd={handleTouchEnd}
+                    style={{display:"flex",alignItems:"center",gap:10,padding:"10px 12px",
+                      opacity: isDragging ? 0.35 : 1,
+                      borderColor: isOver ? "rgba(0,255,136,.6)" : "rgba(255,255,255,.07)",
+                      borderTopWidth: isOver ? 2 : 1,
+                      borderTopColor: isOver ? "#00ff88" : "rgba(255,255,255,.07)",
+                      transform: isDragging ? "scale(1.03)" : "scale(1)",
+                      boxShadow: isDragging ? "0 8px 24px rgba(0,0,0,.5)" : "none",
+                      transition: isDragging ? "none" : "all .15s",
+                      touchAction: editMode ? "none" : "auto",
+                      userSelect: "none",
+                      WebkitUserSelect: "none",
+                    }}>
+                    {editMode && (
+                      <span style={{fontSize:18,color:"rgba(255,255,255,.35)",flexShrink:0,cursor:"grab",padding:"0 2px"}}>⠿</span>
+                    )}
                     <span style={{fontSize:16}}>{t.icon}</span>
                     <div style={{flex:1}}>
                       <div className="rf" style={{fontSize:13}}>{t.label}</div>
                       <div className="mf" style={{fontSize:10,color:cc}}>{CAT_LABELS[t.category]}</div>
                     </div>
                     {editMode&&(
-                      <div style={{display:"flex",gap:4}}>
-                        <button className="updn" onClick={()=>handleMove(t.id,-1)} disabled={i===0}>↑</button>
-                        <button className="updn" onClick={()=>handleMove(t.id,1)}  disabled={i===tasks.length-1}>↓</button>
-                        <button className="del"  onClick={()=>handleDel(t.id)}>✕</button>
-                      </div>
+                      <button className="del" onTouchEnd={e=>{e.stopPropagation();handleDel(t.id);}} onClick={()=>handleDel(t.id)}>✕</button>
                     )}
                   </div>
                 );
               })}
+              {editMode && <div className="mf" style={{textAlign:"center",fontSize:10,color:"rgba(255,255,255,.2)",marginTop:4}}>⠿ を長押しスワイプで並び替え</div>}
             </div>
 
             {/* Add task */}
